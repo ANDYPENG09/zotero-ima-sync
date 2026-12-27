@@ -5,7 +5,7 @@
  *   2) 读取本地 PDF 二进制（Zotero.File.getBinaryContentsAsync）
  *   3) cosUpload    → PUT 到腾讯云 COS
  *   4) add_knowledge → 加入指定知识库
- *   5) 在 Zotero 条目 extra 字段记录 ima-sync-media-id（去重依据）
+ *   5) 在 Zotero 条目 extra 字段记录 附件及目标知识库的同步状态
  */
 "use strict";
 
@@ -60,7 +60,7 @@ class ImaSyncEngine {
     // 只保留有 PDF 附件的条目（文献类）
     const withPdf = [];
     for (const item of items) {
-      if (!item || item.isAttachment()) continue;
+      if (!item || item.deleted || item.isAttachment() || (item.isRegularItem && !item.isRegularItem())) continue;
       const atts = item.getAttachments();
       for (const aid of atts) {
         const att = Zotero.Items.get(aid);
@@ -92,28 +92,49 @@ class ImaSyncEngine {
 
   /* ---------- 已同步状态（extra 字段） ---------- */
 
-  _readSyncState(item) {
-    const extra = item.getField("extra") || "";
-    const m = extra.match(/(?:^|\n)ima-sync-media-id:\s*(\S+)/);
-    return m ? m[1] : null;
+  _marker(att) {
+    // Zotero attachment keys survive library sync. Local numeric IDs need not.
+    const fields = [att.key || att.id, this.opts.knowledgeBaseId, this.opts.folderId || ""];
+    return "ima-sync-attachment: " + fields.map(encodeURIComponent).join("/") + " ";
   }
 
-  _writeSyncState(item, mediaId) {
-    let extra = item.getField("extra") || "";
-    // 移除旧的 ima-sync-* 行
-    extra = extra.replace(/\n?ima-sync-media-id:\s*\S+/g, "");
-    extra = extra.replace(/\n?ima-sync-time:\s*\S+/g, "");
-    const ts = new Date().toISOString().replace("T", " ").slice(0, 19);
-    const newLines = `ima-sync-media-id: ${mediaId}\nima-sync-time: ${ts}`;
-    item.setField("extra", (extra ? extra + "\n" : "") + newLines);
-    try { item.saveTx(); } catch (e) { try { item.save(); } catch (e2) {} }
+  _readSyncState(item, att) {
+    const lines = (item.getField("extra") || "").split(/\r?\n/);
+    const prefix = this._marker(att);
+    const exact = lines.find(line => line.startsWith(prefix));
+    if (exact) return exact.slice(prefix.length).trim();
+    if (lines.some(line => line.startsWith("ima-sync-attachment: "))) return null;
+    // Legacy state cannot identify a PDF or destination. Keep the old skip
+    // behavior until the user explicitly requests a force re-sync.
+    return lines.find(line => /^ima-sync-media-id:[ \t]*\S/.test(line)) || null;
+  }
+
+  async _writeSyncState(item, att, mediaId) {
+    const previous = item.getField("extra") || "";
+    const prefix = this._marker(att);
+    const lines = previous ? previous.split(/\r?\n/).filter(line =>
+      !/^ima-sync-(media-id|time):/.test(line) && !line.startsWith(prefix)
+    ) : [];
+    lines.push(prefix + mediaId, "ima-sync-media-id: " + mediaId,
+      "ima-sync-time: " + new Date().toISOString());
+    const updated = lines.join("\n");
+    item.setField("extra", updated);
+    try {
+      if (typeof item.saveTx === "function") await item.saveTx();
+      else await item.save();
+    } catch (error) {
+      if (item.getField("extra") === updated) item.setField("extra", previous);
+      throw new Error("已入库，但无法保存同步标记。请先核对知识库再重试：" + error.message);
+    }
   }
 
   /* ---------- 单个 PDF 同步 ---------- */
 
   async _syncOne(item, att, path) {
-    const fileName = att.getField("title") || att.attachmentFilename || path.split(/[\\/]/).pop() || "untitled.pdf";
-    const ext = (fileName.split(".").pop() || "pdf").toLowerCase();
+    // Zotero display titles often read "Full Text PDF" without an extension.
+    const name = att.attachmentFilename || path.split(/[\\/]/).pop() || "untitled.pdf";
+    const fileName = /\.pdf$/i.test(name) ? name : name + ".pdf";
+    const ext = "pdf";
     const mime = mimeForExt(ext);
     if (!mime) {
       throw new Error(`不支持的文件类型：${ext}`);
@@ -129,7 +150,8 @@ class ImaSyncEngine {
       content_type: mime,
       file_size: fileSize,
     });
-    const mediaId = created.media_id;
+    if (!created.media_id) throw new Error("缺少 media_id");
+    const mediaId = String(created.media_id);
     const cosKey = created.cos_credential && created.cos_credential.cos_key;
 
     // 2. 读取本地文件（IOUtils 为 Firefox 平台 API，Zotero 7/8/9 均可用；回退 Zotero.File）
@@ -139,10 +161,14 @@ class ImaSyncEngine {
     } catch (e1) {
       try {
         const ab = await Zotero.File.getBinaryContentsAsync(path);
-        buf = new Uint8Array(ab);
+        buf = typeof ab === "string" ? Uint8Array.from(ab, c => c.charCodeAt(0)) : new Uint8Array(ab);
       } catch (e2) {
         throw new Error("读取 PDF 文件失败：" + (e1.message || String(e1)));
       }
+    }
+
+    if (buf.byteLength !== fileSize || !fileSize) {
+      throw new Error("PDF 大小与读取内容不一致或文件为空，已取消上传。");
     }
 
     // 3. 上传（优先 cos_url，其次 COS 凭证）
@@ -162,7 +188,7 @@ class ImaSyncEngine {
     });
 
     // 5. 记录状态
-    this._writeSyncState(item, mediaId);
+    await this._writeSyncState(item, att, mediaId);
     return mediaId;
   }
 
@@ -176,7 +202,7 @@ class ImaSyncEngine {
     this._stopped = false;
     this.stats = { total: 0, done: 0, skipped: 0, failed: 0, uploadedBytes: 0 };
 
-    if (!this.opts.clientId && !this.opts.apiKey && !this.opts.token) {
+    if (!(this.opts.clientId && this.opts.apiKey) && !this.opts.token) {
       throw new Error("请先在设置中填写 IMA Skills API Key（Client ID + Api Key）或 Bearer token。");
     }
     if (!this.opts.knowledgeBaseId) throw new Error("请先在设置中指定 ima 知识库 ID。");
@@ -198,7 +224,7 @@ class ImaSyncEngine {
       const title = (item.getField("title") || item.getField("citekey") || "").slice(0, 60) || path.split(/[\\/]/).pop();
       try {
         // 去重：已同步过且未强制重传 → 跳过
-        const prev = this._readSyncState(item);
+        const prev = this._readSyncState(item, att);
         if (prev && !this.opts.forceResync) {
           this.stats.skipped++;
           this.onProgress({ type: "skip", index: i, title, message: "已同步过，跳过" });

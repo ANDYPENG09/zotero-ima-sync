@@ -15,8 +15,8 @@ A Zotero plugin that syncs your Zotero items and their **PDF attachments** to th
 - Syncs only literature items with PDF attachments (`application/pdf`)
 - **Upload pipeline**: `create_media` (obtain upload URL + COS temporary credentials) → upload file → `add_knowledge` (add to knowledge base)
 - Prefers the `cos_url` returned by `create_media` (pre-signed / gateway URL); falls back to COS V5 signed upload
-- Synced items are marked in the Zotero `Extra` field with `ima-sync-media-id`, so repeat syncs are **automatically skipped** (optional "force re-sync" checkbox)
-- Duplicate-name strategy: Keep both (SAVE) / Replace (REPLACE) / Skip (CANCEL)
+- The plugin skips PDFs already synced to the same knowledge base and folder. Use force re-sync for changed files or to migrate older item-wide markers.
+- The duplicate-name preference is stored locally. The current client does not send it to ima. Check the destination before forcing a repeat upload.
 - API mode: OpenAPI (default) / MCP
 - Real-time progress window (per-item success / skipped / failure status)
 
@@ -66,7 +66,11 @@ A Zotero plugin that syncs your Zotero items and their **PDF attachments** to th
 - Upload: prefers `cos_url` direct PUT; falls back to COS XML API (V5 signature, HMAC-SHA1, credentials dynamically issued by `create_media`, using the standard domain `<bucket>.cos.<region>.myqcloud.com`)
 - Network layer: global `fetch` first, falls back to `Zotero.HTTP`; file reads via `IOUtils` (available in Zotero 7/8/9)
 - Plugin architecture (Zotero 9 adapted): bootstrap (`registerChrome` + `loadSubScript`) → `content/ima-sync-main.js` (preferences panel + context menu + control panel window)
-- Sync state stored in the item `Extra` field: `ima-sync-media-id` / `ima-sync-time`
+- Sync state stored in the item `Extra` field: `ima-sync-attachment` / `ima-sync-media-id` / `ima-sync-time`
+
+The new marker stores the attachment key, knowledge-base and folder IDs, and media ID in Extra. These fields may sync with Zotero. Legacy item-wide markers still skip the entire item until force re-sync. If a local save fails after remote success, verify the destination before retrying to avoid duplicates.
+
+Run `node --test tests/sync.cjs` for offline workflow tests with simulated files and services.
 
 ## Known Limitations (tested, Aug 2026)
 
@@ -129,8 +133,8 @@ python build.py
 - 只同步带 PDF 附件的文献条目（`application/pdf`）
 - 上传链路：`create_media`（获取上传地址 + COS 临时凭证）→ 上传文件 → `add_knowledge` 入库
 - 上传优先使用 `create_media` 返回的 `cos_url`（预签名/网关地址）；未返回时回退 COS V5 签名上传
-- 已同步条目自动在 Zotero `Extra` 字段记录 `ima-sync-media-id`，重复同步自动跳过（可勾选强制重传）
-- 重名策略可选：保留两个（SAVE）/ 覆盖（REPLACE）/ 跳过（CANCEL）
+- 按 PDF 附件、知识库和文件夹分别跳过已同步文件。原文件变更或迁移旧版整条记录标记时，可核对目标库后勾选强制重传。
+- 重名策略只保存在本地，当前客户端不会向 ima 发送该选项。强制重传前请检查目标库。
 - API 模式可选：OpenAPI（默认）/ MCP
 - 实时进度窗口（成功 / 跳过 / 失败逐条显示）
 
@@ -190,7 +194,7 @@ python build.py
 - 上传：优先 `cos_url` 直传；回退 COS XML API（V5 签名，HMAC-SHA1，凭证由 `create_media` 动态下发，使用标准域 `<bucket>.cos.<region>.myqcloud.com`）
 - 网络层：全局 `fetch` 优先，回退 `Zotero.HTTP`；读文件用 `IOUtils`（Zotero 7/8/9 均可用）
 - 插件架构（Zotero 9 适配）：bootstrap（`registerChrome` + `loadSubScript`）→ `content/ima-sync-main.js`（偏好面板 + 右键菜单 + 面板窗口）
-- 同步状态存于条目 `Extra` 字段：`ima-sync-media-id` / `ima-sync-time`
+- 同步状态存于条目 `Extra` 字段：`ima-sync-attachment` / `ima-sync-media-id` / `ima-sync-time`
 
 ## 已知限制（实测结论，2026-08）
 

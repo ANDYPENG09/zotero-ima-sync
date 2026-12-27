@@ -89,23 +89,12 @@ def gen_icon():
 
 
 def build_xpi():
-    files = []
-    for dirpath, _, filenames in os.walk(ROOT):
-        if "__pycache__" in dirpath or "node_modules" in dirpath or "test" in dirpath or "ima_probe" in dirpath:
-            continue
-        if "对照测试" in dirpath or ".git" in dirpath:
-            continue
-        for fn in filenames:
-            full = os.path.join(dirpath, fn)
-            rel = os.path.relpath(full, ROOT)
-            if rel.startswith(("build.py", "build_realtest.py", "README.md", "CHANGELOG.md", "LICENSE", ".gitignore")) or rel.endswith(".xpi"):
-                continue
-            if rel.startswith("."):
-                continue
-            # 排除真实运行时自测的诊断产物（哨兵/HTTP 上报文件/结果文件）
-            if rel in ("SELFTEST_RUN",) or rel.startswith(("http_", "real_verify_")):
-                continue
-            files.append((full, rel.replace(os.sep, "/")))
+    # Include only runtime resources. Parent directory names may contain
+    # "test" or ".git", and local probes must never be packaged.
+    paths = ["bootstrap.js", "manifest.json", "icons/favicon.png"]
+    paths.extend("content/" + name for name in os.listdir(os.path.join(ROOT, "content"))
+                 if name.endswith((".js", ".xhtml")) and not name.startswith("."))
+    files = [(os.path.join(ROOT, rel), rel) for rel in paths]
 
     files.sort(key=lambda t: t[1])
     # 打包方式与 zotero-plugin-template（BBT 等官方插件）一致：全部 DEFLATED。
